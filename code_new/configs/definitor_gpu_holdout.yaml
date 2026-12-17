@@ -1,0 +1,32 @@
+# Definitor from scratch on a CUDA GPU WITHOUT the 70 clinic photos (001АЄЯ01 ... 050ММШ01),
+# so that they stay an independent test set (benchmark-runs/images, tools/dice_benchmark.py).
+# Same input size and settings as definitor_cpu (288 px), plus a stronger defocus augmentation
+# for blurred / hazy photos (012ВМЦ01/02, 027ІГБ01 were missed).
+#   python code_new/train_surgical.py --config code_new/configs/definitor_gpu_holdout.yaml
+# Then x16 -> x12 -> x9 with definitor_gpu_holdout_from_x16.yaml.
+extends: definitor_cpu.yaml
+
+run:
+  name: definitor_gpu_holdout
+
+device:
+  use_cuda_if_available: true
+
+training:
+  batch_size: 4
+  effective_batch_size: 4   # as in definitor_cpu: comparable optimizer steps per pass
+  num_workers: 4
+
+datasets:
+  - name: local_definitor_holdout
+    images: training-data/eye-nerve-definitor/prepared_512/images
+    masks: training-data/eye-nerve-definitor/prepared_512/masks
+    exclude: '^\d{3}[^\W\d_]+\d{2}(_\d)?$'     # clinic names: 015МЛФ01, 008АЛШ01_2 (not ODIR, not eye_case_*)
+
+augmentation:
+  defocus_p: 0.3                 # share of training images made blurry
+  defocus_sigma_pct: [0.5, 2.0]  # gaussian sigma, % of the input size (288 px -> 1.4 ... 5.8 px)
+  defocus_contrast: [0.5, 1.0]   # contrast left after the blur (hazy photos are also flat)
+
+surgical:
+  max_cycles: 2                  # x64 -> x32 -> x16, then continue with the _from_x16 config

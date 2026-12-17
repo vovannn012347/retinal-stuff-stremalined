@@ -272,6 +272,9 @@ class DefinitorTask:
         self.bc = a.get('brightness_contrast', [0.15, 0.15])
         self.gamma = float(a.get('gamma', 0.0))           # gamma in [1/(1+g), 1+g]
         self.blur_p = float(a.get('blur_p', 0.0))
+        self.defocus_p = float(a.get('defocus_p', 0.0))                       # 0 = off (old behaviour)
+        self.defocus_sigma = tuple(a.get('defocus_sigma_pct', [0.5, 1.5]))    # % of the input size
+        self.defocus_contrast = tuple(a.get('defocus_contrast', [0.6, 1.0]))
         self.tol = int(cfg.gate.get('boundary_tolerance_px', 0))
         lo = cfg.loss
         self.pos_weight = float(lo.get('pos_weight', 3.0))
@@ -295,7 +298,12 @@ class DefinitorTask:
             if stem.endswith('.mask'):
                 masks[stem[:-5]] = p
         samples, no_mask = [], 0
+        excl = re.compile(ds_cfg['exclude']) if ds_cfg.get('exclude') else None
+        n_excl = 0
         for p in D.list_images(img_dir):
+            if excl and excl.search(p.stem):          # e.g. images kept back as an independent test set
+                n_excl += 1
+                continue
             m = masks.get(p.stem)
             if m is None:
                 no_mask += 1
@@ -303,7 +311,8 @@ class DefinitorTask:
             samples.append(D.Sample(str(p), D.group_key(p.name, self.cfg.get('group_regex')), (), mask=str(m)))
         used = {Path(s.mask).name for s in samples}
         self.log(f"  [data] {len(samples)} image+mask pairs; {no_mask} images without a mask, "
-                 f"{len(masks) - len(used)} masks without an image (skipped)")
+                 f"{len(masks) - len(used) - n_excl} masks without an image (skipped)"
+                 + (f"; {n_excl} images excluded by '{ds_cfg['exclude']}'" if n_excl else ''))
         if not samples:
             raise RuntimeError(f"No image/mask pairs in {img_dir} + {mask_dir} (masks must be <image stem>.mask.<ext>)")
         return samples
@@ -348,6 +357,16 @@ class DefinitorTask:
             if self.blur_p > 0 and torch.rand(1).item() < self.blur_p:
                 import torchvision.transforms.functional as TF
                 x = TF.gaussian_blur(x, kernel_size=5, sigma=float(torch.empty(1).uniform_(0.5, 1.2)))
+            if self.defocus_p > 0 and torch.rand(1).item() < self.defocus_p:
+                # defocused / hazy photo: strong blur (sigma in % of the image size) + washed-out contrast
+                import torchvision.transforms.functional as TF
+                s = float(torch.empty(1).uniform_(*self.defocus_sigma)) * self.size / 100.0
+                k = int(2 * round(3 * s) + 1)
+                inside = x > -0.97                                  # retina; the black border stays black
+                x = TF.gaussian_blur(x, kernel_size=k, sigma=s)
+                c = float(torch.empty(1).uniform_(*self.defocus_contrast))
+                m = x[inside].mean() if inside.any() else x.mean()
+                x = torch.where(inside, ((x - m) * c + m).clamp_(-1, 1), torch.full_like(x, -1.0))
             if self.bc and any(v > 0 for v in self.bc):
                 b = float(torch.empty(1).uniform_(-self.bc[0], self.bc[0])) * 2
                 c = 1.0 + float(torch.empty(1).uniform_(-self.bc[1], self.bc[1]))

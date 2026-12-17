@@ -1,0 +1,14 @@
+# x16 -> x12 -> x9 for the hold-out definitor (same as definitor_cpu_from_x16, other run).
+#   python code_new/train_surgical.py --config code_new/configs/definitor_gpu_holdout_from_x16.yaml
+extends: definitor_gpu_holdout.yaml
+
+run:
+  name: definitor_gpu_holdout_from_x16
+
+model:
+  init: checkpoint
+  checkpoint: training-runs/definitor_gpu_holdout/accepted/cycle_02.pth
+
+surgical:
+  cut_ratio: 0.25
+  max_cycles: 2
