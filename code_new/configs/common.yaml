@@ -139,7 +139,7 @@ surgical:
                                         #   cut until recovery fails; each half cut leaves ~1/4 of the params)
   retry_ratio_factor: 0.5               # recovery failed -> back to the last accepted model, cut less
   max_retries: 2
-  min_cut_ratio: 0.03
+  min_cut_ratio: 0.125                  # 50 % cuts; a failed recovery retries at 25 %, then 12.5 %, then stops
 
 # Long-term plateau watchdog: in a learn phase, if the best smoothed gate score of the last `passes` passes
 # is not better (by min_delta) than the score `passes` passes ago - whatever size the network had then -
