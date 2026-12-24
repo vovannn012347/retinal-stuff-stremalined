@@ -1,0 +1,18 @@
+# Benchmark / test sets for a trained classifier (never used in training). One dataset per test set:
+#   python code_new/evaluate.py --config code_new/configs/classifier_benchmark.yaml --model training-runs/<run>/final_model.pth --dataset 0
+#   --dataset 0  REFUGE test (benchmark-data)      1  clinic fundus      2  clinic smartphone
+extends: classifier_clean.yaml
+
+datasets:
+  - name: refuge_test
+    path: benchmark-data/source_classifier/refuge-test
+    images: .
+    labels: .
+  - name: clinic_fundus
+    path: training-data/source_classifier/ML_local_fundus
+    images: .
+    labels: .
+  - name: clinic_smartphone
+    path: training-data/source_classifier/local_dataset_retconned
+    images: .
+    labels: .

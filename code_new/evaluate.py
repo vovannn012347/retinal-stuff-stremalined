@@ -17,8 +17,23 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from surgical import data as D                                    # noqa: E402
-from surgical.config import load_config                           # noqa: E402
+from surgical.config import load_config, pick_device              # noqa: E402
 from surgical.tasks import get_task, load_model_any, _TaskDataset  # noqa: E402
+
+
+def evaluate_dataset(task, model, ds_cfg, dev, batch_size=4, names=None):
+    """metrics of `model` on one dataset of the config (only the images in `names` if given) -> (metrics, n)"""
+    samples = task.scan(ds_cfg)
+    if names is not None:
+        samples = [s for s in samples if Path(s.path).name in names]
+    store = D.ImageStore(task.load, cache=False)
+    loader = torch.utils.data.DataLoader(_TaskDataset(samples, store, task.item, False), batch_size=batch_size)
+    acc = task.new_accumulator()
+    model.eval()
+    with torch.no_grad():
+        for x, y, _ in loader:
+            acc.add(model(x.to(dev)), y.to(dev))
+    return acc.result(), len(samples)
 
 
 def main():
@@ -36,7 +51,7 @@ def main():
     cfg = load_config(a.config, a.set)
     task = get_task(cfg)
     model = load_model_any(a.model).eval()
-    dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    dev = pick_device(cfg)
     model.to(dev)
     print(f"model: {type(model).__name__}, {sum(p.numel() for p in model.parameters()):,} params")
 
@@ -62,18 +77,9 @@ def main():
                 print(Path(p).name, ' '.join(f"{n}={v:.3f}" for n, v in zip(task.order, pr)))
         return
 
-    samples = task.scan(cfg.datasets[a.dataset])
-    if a.split:
-        names = set(json.loads(Path(a.split).read_text(encoding='utf-8'))['test'])
-        samples = [s for s in samples if Path(s.path).name in names]
-    store = D.ImageStore(task.load, cache=False)
-    loader = torch.utils.data.DataLoader(_TaskDataset(samples, store, task.item, False), batch_size=a.batch_size)
-    acc = task.new_accumulator()
-    with torch.no_grad():
-        for x, y, _ in loader:
-            acc.add(model(x.to(dev)), y.to(dev))
-    m = acc.result()
-    print(f"{len(samples)} samples: {task.short(m)}")
+    names = set(json.loads(Path(a.split).read_text(encoding='utf-8'))['test']) if a.split else None
+    m, n = evaluate_dataset(task, model, cfg.datasets[a.dataset], dev, a.batch_size, names)
+    print(f"{n} samples: {task.short(m)}")
     for k, v in m.items():
         if k not in ('gate_main', 'gate_recall'):
             print(f"  {k:24s} {v:.4f}" if isinstance(v, float) else f"  {k:24s} {v}")

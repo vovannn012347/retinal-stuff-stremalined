@@ -102,3 +102,22 @@ def load_config(path, overrides=None) -> Cfg:
     data = _load_yaml(path.resolve())
     data = apply_overrides(data, overrides)
     return Cfg.wrap(data)
+
+
+def pick_device(cfg):
+    """device.type: auto (CUDA if present) | cpu | cuda (stop if there is no CUDA GPU).
+    The older device.use_cuda_if_available: false still means cpu."""
+    import torch
+    dv = cfg.get('device', {}) or {}
+    kind = str(dv.get('type', 'auto')).lower()
+    if kind == 'auto' and dv.get('use_cuda_if_available', True) is False:
+        kind = 'cpu'
+    if kind == 'cuda':
+        if not torch.cuda.is_available():
+            raise SystemExit("device.type is cuda but no CUDA GPU is available (set device.type: cpu or auto)")
+        return torch.device('cuda')
+    if kind == 'cpu':
+        return torch.device('cpu')
+    if kind != 'auto':
+        raise SystemExit(f"device.type must be auto | cpu | cuda, got {kind!r}")
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')

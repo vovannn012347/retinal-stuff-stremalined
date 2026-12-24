@@ -6,3 +6,6 @@ pillow>=10.0
 pyyaml>=6.0
 opencv-python>=4.8       # prepare_definitor_inputs.py (CLAHE / HSV); the executor ships 4.9
 matplotlib>=3.7          # plot_log.py only
+timm>=1.0                # comparison networks: MobileNetV3, MobileNetV4, EfficientNet-Lite0 (ImageNet weights
+                         #   are downloaded once into ~/.cache/huggingface on the first run)
+torch-pruning>=1.5       # channel dependencies of those networks for Butcher / Surgical Slicing

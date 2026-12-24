@@ -1,0 +1,34 @@
+# Compression comparison (orchestrate_compare.py). Every network goes through the same stages with the same
+# seed, data, input size (224), labels, loss, pos_weight, 2-of-8 batches and crops per pass - all taken from
+# train_config; only what is listed here differs.
+#   python code_new/orchestrate_compare.py --config code_new/configs/compare.yaml
+train_config: classifier_clean.yaml       # relative to this file
+benchmark_config: classifier_benchmark.yaml
+output: training-runs/cmp_results         # results.csv + orchestrate.log
+prefix: cmp                               # run folders: training-runs/cmp_<network>_<stage>
+seed: 1234
+dense_init: pretrained                    # pretrained (ImageNet) | scratch
+device: cpu                               # auto | cpu | cuda - every run and the benchmark
+set: []                                   # extra --set overrides for every run, e.g. [training.batch_size=8]
+
+networks:
+  - name: vgg16
+    set: [model.family=vgg]
+  - name: mobilenetv3
+    set: [model.family=timm, model.variant=mobilenetv3_large_100]
+  - name: mobilenetv4
+    set: [model.family=timm, model.variant=mobilenetv4_conv_small]
+  - name: efficientnet_lite0
+    set: [model.family=timm, model.variant=efficientnet_lite0]
+
+stages:
+  dense: [surgical.max_cycles=0]
+  butcher: [surgical.method=butcher, surgical.importance=index, surgical.index_pattern=auto]
+  surgical: [surgical.method=surgical, surgical.importance=index, surgical.index_pattern=interleaved]
+  # random weights learn slower than fine-tuning: every layer gets the "new layers" rate (1e-3)
+  scratch: [surgical.max_cycles=0, training.lr=1.0e-3, training.new_layers_lr_mult=1]
+
+benchmark:
+  cpu_timing_images: 50                   # CPU time per image, batch 1, measured on CPU for every model
+  cpu_threads: 0                          # 0 = all cores
+  batch_size: 8

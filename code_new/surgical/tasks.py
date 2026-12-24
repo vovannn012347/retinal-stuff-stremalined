@@ -86,14 +86,33 @@ class ClassifierTask:
 
     # data
     def scan(self, ds_cfg) -> List[D.Sample]:
+        """One dataset = one folder with images/ + labels/, or several (`paths: [...]`) trained as ONE set
+        (mixed in every batch). `exclude: [names]` leaves out images under a folder of that name (test sets)."""
+        if ds_cfg.get('paths'):
+            out = []
+            for pth in ds_cfg['paths']:
+                sub = {k: v for k, v in dict(ds_cfg).items() if k != 'paths'}
+                if isinstance(pth, dict):           # {path, images, labels}: photos and labels in different folders
+                    sub.update(dict(pth))
+                else:
+                    sub['path'] = pth
+                out += self.scan(sub)
+            pos = np.sum(np.stack([s.labels for s in out]) >= self.thr, axis=0)
+            self.log(f"  [data] together: {len(out)} crops, positives per label {dict(zip(self.order, pos.tolist()))}")
+            return out
         root = resolve_path(ds_cfg['path'])
+        excl = {str(x).lower() for x in (ds_cfg.get('exclude') or [])}
         img_dir, lbl_dir = root / ds_cfg.get('images', 'images'), root / ds_cfg.get('labels', 'labels')
         for d in (img_dir, lbl_dir):
             if not d.is_dir():
                 raise FileNotFoundError(f"Dataset folder not found: {d}")
         samples, missing = [], 0
+        n_excl = 0
         for p in D.list_images(img_dir):
             rel = p.relative_to(img_dir)
+            if excl and excl & {x.lower() for x in rel.parts[:-1]}:
+                n_excl += 1
+                continue
             cands = [lbl_dir / rel.parent / (p.name + '.csv'), lbl_dir / rel.parent / (p.stem + '.csv'),
                      lbl_dir / (p.name + '.csv')]
             lbl = next((c for c in cands if c.is_file()), None)
@@ -105,6 +124,8 @@ class ClassifierTask:
                                     tuple(int(v >= self.thr) for v in labels), labels=labels))
         if missing:
             self.log(f"  [data] {root.name}: {missing} image(s) without a label file were skipped")
+        if n_excl:
+            self.log(f"  [data] {root.name}: {n_excl} image(s) left out (exclude: {sorted(excl)})")
         if not samples:
             raise RuntimeError(f"No labelled images in {root}")
         pos = np.sum(np.stack([s.labels for s in samples]) >= self.thr, axis=0)
@@ -148,11 +169,30 @@ class ClassifierTask:
 
     # model
     def build_model(self):
-        from .model import GlaucomaNet, default_channels, init_from_vgg16
+        """model.family vgg (GlaucomaNet, VGG16 layout) | timm (model.variant: mobilenetv3_large_100,
+        mobilenetv4_conv_small, efficientnet_lite0). model.init: pretrained (ImageNet; 'vgg16' = same for vgg) |
+        scratch | scratch_like (random weights in the shape of model.checkpoint - from-scratch control)"""
+        from .model import GlaucomaNet, default_channels, init_from_vgg16, build_from_arch
         m = self.cfg.model
+        init, family = str(m.init), str(m.get('family', 'vgg'))
+        if init == 'scratch_like':
+            from .timm_net import reinit_
+            src = self.load_model(resolve_path(m.checkpoint))
+            model = reinit_(build_from_arch(src.arch()))
+            self.log(f"model: random weights in the shape of {m.checkpoint}")
+            return model
+        pretrained = init in ('pretrained', 'vgg16')
+        if family == 'timm':
+            from .timm_net import TimmNet
+            model = TimmNet(str(m.variant), len(self.order), self.size, pretrained=pretrained)
+            if pretrained:
+                self.log(f"model {m.variant} initialised from ImageNet (timm)")
+            return model
+        if family != 'vgg':
+            raise SystemExit(f"model.family must be vgg | timm, got {family!r}")
         model = GlaucomaNet(default_channels(int(m.base)), int(m.hidden), len(self.order), self.size,
                             head=m.get('head', 'gap'))
-        if m.init == 'vgg16':
+        if pretrained:
             init_from_vgg16(model); self.log("model initialised from VGG16 (ImageNet)")
         return model
 
@@ -165,10 +205,12 @@ class ClassifierTask:
         return model
 
     def cut_exclude(self):
+        if str(self.cfg.model.get('family', 'vgg')) == 'timm':
+            return ()
         return () if self.cfg.surgical.get('cut_fc_hidden', True) else ('fc.0',)
 
     def model_extra(self):
-        return {'model_class': 'GlaucomaNet', 'label_order': self.order, 'task': 'classifier'}
+        return {'model_class': 'TimmNet' if str(self.cfg.model.get('family', 'vgg')) == 'timm' else 'GlaucomaNet', 'label_order': self.order, 'task': 'classifier'}
 
     # loss / metrics
     def loss(self, logits, y):

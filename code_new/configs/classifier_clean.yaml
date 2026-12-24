@@ -1,0 +1,42 @@
+# Clean run (December 2026): binary glaucoma classifier, tuned for recall, on training-data/source_classifier.
+#   GPU PC:   python code_new/train_surgical.py --config code_new/configs/classifier_clean.yaml
+#   CPU PC:   python code_new/train_surgical.py --config code_new/configs/classifier_clean_cpu.yaml
+# Any value can be changed for a run without editing this file, e.g.
+#   --set training.lr=5e-5 --set preprocess.size=224 --set run.name=clean_lr5e-5
+extends: classifier_base.yaml
+
+run:
+  name: classifier_clean
+
+# All training crops: training-data/source_classifier/<set>/<class>/<name>.png with <name>.csv beside it
+# (glaucoma, valid_image, kind). exclude: test sets - never trained on, scored with classifier_benchmark.yaml.
+datasets:
+  - name: clean_all
+    path: training-data/source_classifier
+    images: .
+    labels: .
+    exclude: [ML_local_fundus, local_dataset_retconned]
+
+folds:
+  max_items_per_pass: 1250              # 1,000-1,500 crops per pass (250 per fold step at k=5)
+
+preprocess:
+  size: 224                             # same input for every network in the comparison
+
+labels:
+  order: [glaucoma, valid_image]
+  positive_threshold: 0.5               # glaucoma 1.0 / 0.0; valid_image (disc share 0..1) counts as valid from 0.5
+  group_regex: null                     # built-in keys: ODIR / FD3611 "1138_left" -> 1138, clinic "P002_1" -> P002,
+                                        #   crops "_cropped_<n>" stripped, so all crops of a photo share a patient
+  learning:
+    enabled: true
+    labels: [glaucoma]                  # valid_image comes from geometry (disc share) - never moved
+
+training:
+  pos_weight: [2.0, 1.0]                # missed glaucoma costs 2x; the batch rule below already lifts positives
+  min_positive_per_batch: 4             # of batch_size 16 = 2 per 8 (scaled automatically if the batch is halved)
+  max_positive_repeats: 3               # a glaucoma crop at most 3x per fold step (augmented each time)
+
+gate:
+  accuracy_labels: [glaucoma, valid_image]
+  recall_labels: [glaucoma]

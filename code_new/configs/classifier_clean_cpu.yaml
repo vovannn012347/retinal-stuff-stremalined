@@ -1,0 +1,14 @@
+# Clean run on a CPU-only PC (Windows or Linux): same as classifier_clean.yaml, smaller batches.
+extends: classifier_clean.yaml
+
+run:
+  name: classifier_clean_cpu
+
+device:
+  type: cpu
+
+training:
+  batch_size: 8
+  effective_batch_size: 16
+  min_positive_per_batch: 2             # of 8
+  num_workers: 0                        # Windows: worker processes are slow to start and copy the image cache

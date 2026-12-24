@@ -18,6 +18,20 @@ def _mods(model):
     return dict(model.named_modules())
 
 
+def _generic(model):
+    """networks with coupled channels (timm MobileNet / EfficientNet) are sliced by surgery_generic"""
+    return hasattr(model, 'pruning_units')
+
+
+def _g():
+    from . import surgery_generic
+    return surgery_generic
+
+
+def _width(model, name):
+    return _g().n_out(model, name) if _generic(model) else n_out(_mods(model)[name])
+
+
 def out_axis(m):
     return 1 if isinstance(m, nn.ConvTranspose2d) else 0
 
@@ -40,10 +54,14 @@ def _input_segments(model, node, widths):
 
 
 def unit_names(model, exclude=()) -> List[str]:
+    if _generic(model):
+        return _g().unit_names(model, exclude)
     return [n['name'] for n in model.graph() if n['cut'] and n['name'] not in exclude]
 
 
 def importance(model, name: str, mode: str = "l1") -> torch.Tensor:
+    if _generic(model):
+        return _g().importance(model, name, mode)
     mods = _mods(model)
     m = mods[name]
     w = m.weight.detach().abs().transpose(0, out_axis(m))           # outputs first
@@ -68,7 +86,7 @@ def importance(model, name: str, mode: str = "l1") -> torch.Tensor:
     return score
 
 
-INDEX_PATTERNS = ('interleaved', 'first', 'last')
+INDEX_PATTERNS = ('interleaved', 'first', 'last', 'auto')
 
 
 def index_pattern(n: int, n_cut: int, pattern: str = 'interleaved') -> List[int]:
@@ -76,8 +94,10 @@ def index_pattern(n: int, n_cut: int, pattern: str = 'interleaved') -> List[int]
     interleaved: evenly spread, ratio 0.5 -> [1, 3, 5, ...], 0.25 -> [2, 6, 10, ...]
     first:       the first n_cut channels [0 .. n_cut-1]  (what the old Butcher Slicing code did in practice:
                  prune.ln_structured(n=0) scores every channel the same, so the first half went)
-    last:        the last n_cut channels"""
-    if pattern == 'interleaved':
+    last:        the last n_cut channels
+    auto:        Butcher Slicing - of the interleaved position sets (ratio 0.5: odd or even channels), the one
+                 with the smaller sum of |w| (see select_units; here = interleaved)"""
+    if pattern in ('interleaved', 'auto'):
         return sorted({min(n - 1, int((k + 0.5) * n / n_cut)) for k in range(n_cut)})
     if pattern == 'first':
         return list(range(n_cut))
@@ -92,27 +112,44 @@ def select_units(model, ratio: float, min_channels: int, exclude=(), mode: str =
     mode index:          fixed, evenly interleaved positions (ratio 0.5 = every odd channel), as in the
                          method spec - the weights are not looked at; the penalty empties them before the cut.
     mode l1 / l1_inout:  the `ratio` outputs with the smallest weights."""
-    mods = _mods(model)
     sel = {}
     for name in unit_names(model, exclude):
-        n = n_out(mods[name])
+        n = _width(model, name)
         n_cut = min(int(n * ratio), max(0, n - min_channels))
         if n_cut <= 0:
             continue
-        if mode == "index":
+        if mode == "index" and pattern == 'auto':
+            sel[name] = _auto_pattern(model, name, n, n_cut)
+        elif mode == "index":
             sel[name] = index_pattern(n, n_cut, pattern)
         else:
             sel[name] = sorted(torch.argsort(importance(model, name, mode))[:n_cut].tolist())
     return sel
 
 
+def _auto_pattern(model, name, n, n_cut):
+    """interleaved positions shifted by 0 .. step-1 (ratio 0.5: odd vs even); the shift whose channels have the
+    smallest summed |w| is cut"""
+    imp = importance(model, name, "l1").cpu()
+    base = index_pattern(n, n_cut, 'interleaved')
+    step = max(1, n // max(1, n_cut))
+    best = None
+    for shift in range(step):
+        idx = sorted({(i - base[0] + shift) % n for i in base})
+        if len(idx) != len(base):
+            continue
+        s = float(imp[idx].sum())
+        if best is None or s < best[0]:
+            best = (s, idx)
+    return best[1] if best else base
+
+
 def slice_record(model, sel: Dict[str, List[int]], channel_map: Dict[str, List[int]]) -> List[dict]:
     """Registry entries for one cut: what is removed, in the current and in the ORIGINAL numbering.
     channel_map[layer] = original index of every current output (identity for an uncut layer)."""
-    mods = _mods(model)
     out = []
     for name, idx in sel.items():
-        n = n_out(mods[name])
+        n = _width(model, name)
         orig = channel_map.get(name, list(range(n)))
         drop = set(idx)
         out.append({'layer_index': name, 'original_channels': len(orig), 'sliced_channels': len(idx),
@@ -130,6 +167,8 @@ def _rows(m, idx):
 @torch.no_grad()
 def shrink(model, sel: Dict[str, List[int]], lam: float):
     """Penalty, applied once per pass: w_sel *= (1 - lambda)."""
+    if _generic(model):
+        return _g().shrink(model, sel, lam)
     mods = _mods(model)
     f = 1.0 - float(lam)
     for name, idx in sel.items():
@@ -142,6 +181,8 @@ def shrink(model, sel: Dict[str, List[int]], lam: float):
 
 
 def l2_penalty(model, sel: Dict[str, List[int]]) -> torch.Tensor:
+    if _generic(model):
+        return _g().l2_penalty(model, sel)
     mods = _mods(model)
     terms = []
     for name, idx in sel.items():
@@ -156,6 +197,8 @@ def l2_penalty(model, sel: Dict[str, List[int]]) -> torch.Tensor:
 @torch.no_grad()
 def selected_norm_ratio(model, sel: Dict[str, List[int]]) -> float:
     """mean |w| of selected outputs / mean |w| of kept outputs (1.0 = untouched, ~0 = ready to cut)."""
+    if _generic(model):
+        return _g().selected_norm_ratio(model, sel)
     mods = _mods(model)
     s_sum = s_n = k_sum = k_n = 0.0
     for name, idx in sel.items():
@@ -173,6 +216,8 @@ def selected_norm_ratio(model, sel: Dict[str, List[int]]) -> float:
 @torch.no_grad()
 def cut(model, sel: Dict[str, List[int]]):
     """Returns a new, smaller model with the selected outputs removed (weights copied exactly)."""
+    if _generic(model):
+        return _g().cut(model, sel)
     mods = _mods(model)
     graph = model.graph()
     old_w = model.widths()

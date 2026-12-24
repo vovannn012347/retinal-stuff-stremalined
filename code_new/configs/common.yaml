@@ -8,7 +8,8 @@ run:
   seed: 1234
 
 device:
-  use_cuda_if_available: true
+  type: auto                             # auto (CUDA GPU if there is one, else CPU) | cpu | cuda
+  use_cuda_if_available: true            # older setting; false = cpu
   amp: auto                              # auto = float16 autocast on CUDA, off on CPU
   cpu_threads: 0                         # 0 = all cores
 
@@ -23,6 +24,10 @@ folds:
   min_steps_per_step: 0                 # >0: sweep the fold as often as needed for this many optimizer steps
   passes_per_dataset: 3                 # switch to the next dataset after this many passes
   test_fraction: 0.10                   # patients held out completely (never trained on); 0 = off
+  max_items_per_pass: 0                 # >0: crops shown per pass at most (split over the k fold steps; replay
+                                        #   copies and repeated positives count); different crops every pass
+  max_eval_items_per_pass: null         # next-fold check after each step, all steps together: null = same as
+                                        #   max_items_per_pass, 0 = whole fold; held-out test patients always in full
 
 # ── Mistake replay ────────────────────────────────────────────────────────────────────
 # Every sample's error (0..1) is measured when its fold is the "next fold" test (clean image,
@@ -94,6 +99,10 @@ gate:
 
 # ── SurgicalSlicing schedule ──────────────────────────────────────────────────────────
 surgical:
+  method: surgical                      # surgical: dropout ramp + penalty, then cut  |  butcher: cut at once
+                                        #   after every accepted model (no ramp, no penalty), then recover
+  butcher_dropout: 0.3                  # butcher: fixed dropout on the dropout layers while learning
+  butcher_dropout_off_passes: 1         # butcher: dropout off for this many passes right after every cut
   # learn phase
   learn_dropout: 0.04                   # light dropout already while learning; the ramp continues from here
                                         # (keep it a multiple of dropout_step so the ramp hits 0.20 exactly)
@@ -131,6 +140,16 @@ surgical:
   retry_ratio_factor: 0.5               # recovery failed -> back to the last accepted model, cut less
   max_retries: 2
   min_cut_ratio: 0.03
+
+# Long-term plateau watchdog: in a learn phase, if the best smoothed gate score of the last `passes` passes
+# is not better (by min_delta) than the score `passes` passes ago - whatever size the network had then -
+# the run stops: stalled/pass_NNNN.json (metrics, score history) + stalled/model_pass_NNNN.pth, and the
+# last accepted model becomes final_model.pth as usual. Restart from that point: same command + --resume
+# (add --set ... to change something, e.g. training.lr).
+watchdog:
+  enabled: true
+  passes: 10                            # at least 10
+  min_delta: 0.002
 
 logging:
   print_every_steps: 1

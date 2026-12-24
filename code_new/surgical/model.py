@@ -132,7 +132,10 @@ def arch_from_state_dict(sd: dict, input_size: int = 128) -> dict:
             'input_size': input_size, 'in_channels': sd['encoder1.0.weight'].shape[1], 'head': head}
 
 
-def build_from_arch(arch: dict) -> GlaucomaNet:
+def build_from_arch(arch: dict):
+    if arch.get('family') == 'timm':
+        from .timm_net import build_timm_from_arch
+        return build_timm_from_arch(arch)
     return GlaucomaNet(**arch)
 
 

@@ -9,6 +9,7 @@ Fold rotation (the training method):
 import csv
 import hashlib
 import json
+import math
 import random
 import re
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ class Sample:
 # ── Patient grouping ──────────────────────────────────────────────────────────────────
 _ODIR = re.compile(r'^(\d+)_(left|right)(_\d+)*$', re.IGNORECASE)        # 1138_left_0 -> 1138
 _LOCAL = re.compile(r'^\d{3}(\D+?)\d{2}(_\d+)*$')                       # 028ІГБ02_1_0 -> ІГБ
+_CLINIC = re.compile(r'^([PX]\d{2,3})_')                                   # P002_1_cropped_3 -> P002 (anonymised clinic set)
 
 
 def group_key(filename: str, regex: Optional[str] = None) -> str:
@@ -51,6 +53,9 @@ def group_key(filename: str, regex: Optional[str] = None) -> str:
     if m:
         return m.group(1)
     m = _LOCAL.match(stem)
+    if m:
+        return m.group(1)
+    m = _CLINIC.match(stem)
     if m:
         return m.group(1)
     return stem
@@ -312,24 +317,110 @@ class MistakeTracker:
 
 
 class SettableSampler(Sampler):
-    """Sampler whose index list is replaced between fold steps (keeps DataLoader workers alive)."""
+    """Sampler whose index list is replaced between fold steps (keeps DataLoader workers alive).
 
-    def __init__(self, shuffle: bool, seed: int):
+    Optional positive balancing (classifier, training.min_positive_per_batch): every batch of
+    `batch` items gets at least `min_pos` positives. When there are too few, positives are repeated
+    (each at most `max_repeat` times per fold step, augmentation makes the copies differ); when even
+    that is not enough, only as many negatives are used as fit next to them - a different random
+    subset every time, so all negatives are seen over the passes. Positive = positives[i] is True."""
+
+    def __init__(self, shuffle: bool, seed: int, positives=None, min_pos: int = 0, batch: int = 0,
+                 max_repeat: int = 3):
         self.indices: List[int] = []
         self.shuffle = shuffle
         self.rng = random.Random(seed)
+        self.positives = positives          # list/array of bool per sample index, or None
+        self.min_pos, self.batch, self.max_repeat = int(min_pos), int(batch), max(1, int(max_repeat))
+        self.max_items = 0                  # >0: at most this many items per fold step (folds.max_items_per_pass / k)
+        self.last_stats = {}
 
     def set(self, indices):
         self.indices = list(indices)
 
-    def __iter__(self):
+    def configure(self, min_pos: int, batch: int, max_repeat: int = None):
+        self.min_pos, self.batch = int(min_pos), int(batch)
+        if max_repeat is not None:
+            self.max_repeat = max(1, int(max_repeat))
+
+    def _order(self):
         idx = list(self.indices)
         if self.shuffle:
             self.rng.shuffle(idx)
-        return iter(idx)
+        k, B = self.min_pos, self.batch
+        if not (self.shuffle and self.positives is not None and 0 < k < B and idx):
+            return idx
+        P = [i for i in idx if self.positives[i]]
+        N = [i for i in idx if not self.positives[i]]
+        if not P or not N:
+            return idx
+        n_batches = math.ceil(len(idx) / B)
+        if len(P) >= k * n_batches:                     # enough already: just spread them evenly
+            pool_p, pool_n = P, N
+        else:
+            uniq = list(dict.fromkeys(P))
+            cap = len(uniq) * self.max_repeat           # most positive slots we may fill
+            want_batches = math.ceil(len(N) / (B - k))
+            pos_slots = min(cap, k * want_batches)
+            pool_p = list(P)
+            reps = {i: P.count(i) for i in uniq}
+            j = 0
+            while len(pool_p) < pos_slots:
+                i = uniq[j % len(uniq)]
+                j += 1
+                if reps[i] < self.max_repeat:
+                    reps[i] += 1
+                    pool_p.append(i)
+                elif all(r >= self.max_repeat for r in reps.values()):
+                    break
+            n_batches = max(1, len(pool_p) // k)
+            pool_n = N[:n_batches * (B - k)]            # rotating subset (N is freshly shuffled)
+            self.rng.shuffle(pool_p)
+        batches = [[] for _ in range(max(1, math.ceil((len(pool_p) + len(pool_n)) / B)))]
+        nb = len(batches)
+        for t, i in enumerate(pool_p):                  # round robin: every batch gets its share
+            batches[t % nb].append(i)
+        t = 0
+        for i in pool_n:
+            while len(batches[t % nb]) >= B:
+                t += 1
+            batches[t % nb].append(i)
+            t += 1
+        out = []
+        for b in batches:
+            self.rng.shuffle(b)
+            out.extend(b)
+        npos = sum(1 for i in out if self.positives[i])
+        self.last_stats = {'items': len(out), 'positives': npos, 'neg_used': len(pool_n), 'neg_total': len(N),
+                           'pos_unique': len(set(i for i in out if self.positives[i]))}
+        return out
+
+    def _capped(self, order):
+        # whole batches from the front: the 2-of-8 mix is per batch, so it survives; the order is reshuffled
+        # every step and negatives rotate, so over the passes every crop still comes up
+        if self.max_items and len(order) > self.max_items:
+            n = self.max_items if not self.batch else max(self.batch, self.max_items // self.batch * self.batch)
+            order = order[:n]
+            if self.last_stats:
+                npos = sum(1 for i in order if self.positives and self.positives[i])
+                self.last_stats = dict(self.last_stats, items=len(order), positives=npos, neg_used=len(order) - npos)
+        return order
+
+    def __iter__(self):
+        self._cached = self._capped(self._order())
+        return iter(self._cached)
 
     def __len__(self):
-        return len(self.indices)
+        if self.shuffle and self.positives is not None and 0 < self.min_pos < self.batch:
+            return len(self._capped(self._order_len()))
+        return min(len(self.indices), self.max_items) if self.max_items else len(self.indices)
+
+    def _order_len(self):
+        # same arithmetic as _order without shuffling cost matters little; reuse it
+        state = self.rng.getstate()
+        o = self._order()
+        self.rng.setstate(state)
+        return o
 
 
 # ── Fold rotation schedule ────────────────────────────────────────────────────────────

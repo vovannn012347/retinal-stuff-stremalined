@@ -47,7 +47,7 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from surgical.config import load_config, resolve_path                     # noqa: E402
+from surgical.config import load_config, resolve_path, pick_device        # noqa: E402
 from surgical import data as D                                            # noqa: E402
 from surgical import surgery as S                                         # noqa: E402
 from surgical.phases import SurgicalSchedule                              # noqa: E402
@@ -137,12 +137,31 @@ class Bundle:
             f"folds {[len(f) for f in self.folds]}, test {len(self.test_idx)}"
             + (f", cached in {time.time() - t0:.1f}s" if cfg.preprocess.get('cache_images', True) else ''))
         self.cfg, self.task, self.device = cfg, task, device
-        self.train_sampler = D.SettableSampler(shuffle=True, seed=int(cfg.run.seed))
+        # positive balancing (classifier): at least training.min_positive_per_batch glaucoma crops in every
+        # batch of training.batch_size; kept in proportion if the batch is halved after an out-of-memory error
+        self.min_pos_cfg = int(cfg.training.get('min_positive_per_batch', 0) or 0)
+        self.batch_cfg = int(cfg.training.batch_size)
+        positives = None
+        if self.min_pos_cfg > 0 and getattr(task, 'name', '') == 'classifier':
+            positives = [bool(s.sig and s.sig[0]) for s in self.samples]
+            n_pos = sum(positives)
+            log(f"[data] glaucoma-positive crops: {n_pos} of {len(positives)} ({n_pos / max(1, len(positives)):.1%}); "
+                f"batches get >= {self.min_pos_cfg} of {self.batch_cfg} "
+                f"(repeats <= {int(cfg.training.get('max_positive_repeats', 3))}x, negatives rotate)")
+        self.train_sampler = D.SettableSampler(shuffle=True, seed=int(cfg.run.seed), positives=positives,
+                                               max_repeat=int(cfg.training.get('max_positive_repeats', 3)))
+        cap = int(cfg.folds.get('max_items_per_pass', 0) or 0)
+        if cap > 0:   # crops shown per pass (all fold steps together), replay copies and repeated positives included
+            self.train_sampler.max_items = math.ceil(cap / int(cfg.folds.k))
+            log(f"[data] at most {cap} crops per pass ({self.train_sampler.max_items} per fold step)")
         self.eval_sampler = D.SettableSampler(shuffle=False, seed=0)
+        self.eval_orders = {}
         self.set_batch(int(cfg.training.batch_size))
 
     def set_batch(self, bs):
         self.batch_size = bs
+        if self.min_pos_cfg > 0:
+            self.train_sampler.configure(max(1, math.ceil(self.min_pos_cfg * bs / self.batch_cfg)), bs)
         nw = int(self.cfg.training.num_workers)
         # label learning changes the training targets between steps: workers must be restarted to see them
         persistent = nw > 0 and getattr(self.task, 'label_learner', None) is None
@@ -297,7 +316,7 @@ def main():
         yaml.safe_dump(cfg.to_plain(), allow_unicode=True, sort_keys=False), encoding='utf-8')
 
     dv = cfg.device
-    device = torch.device('cuda' if dv.use_cuda_if_available and torch.cuda.is_available() else 'cpu')
+    device = pick_device(cfg)
     if device.type == 'cpu':
         torch.set_num_threads(int(dv.cpu_threads) or os.cpu_count() or 1)
     else:
@@ -329,6 +348,12 @@ def main():
     plateau = {'best': float('inf'), 'wait': 0}
     pg = {}                       # plateau gate state of the current learn phase (gate.mode: plateau)
     accepted_score = None         # smoothed gate score of the last accepted model
+    wd = {'hist': []}             # long-term plateau watchdog (config watchdog:)
+    stalled = False
+    method = str(sc.get('method', 'surgical'))
+    if method not in ('surgical', 'butcher'):
+        sys.exit(f"surgical.method must be surgical | butcher, got {method!r}")
+    (run_dir / 'run_result.json').unlink(missing_ok=True)       # written again when this run finishes
 
     def selection_mode():
         """what decides the selected channels; a resumed selection made another way is redone"""
@@ -353,6 +378,10 @@ def main():
         pg, accepted_score = st.get('pg', {}), st.get('accepted_score')
         lrc.steps = st.get('lr_steps', 0)
         registry, channel_map = st.get('registry', []), st.get('channel_map', {})
+        wd = st.get('watchdog', wd)
+        if wd.get('stalled'):
+            log(f"[watchdog] restarting after the long-term plateau at pass {wd['stalled']} - its history is cleared")
+            wd = {'hist': [], 'restarted_after': wd['stalled']}
         stored_mode = st.get('selection_mode', 'l1')   # states from before index selection used l1
         if selection and stored_mode != selection_mode():
             # the channels were chosen another way (e.g. l1 before index selection existed): choose them
@@ -379,10 +408,10 @@ def main():
                 # continue slicing an accepted model: keep its cut history in the ORIGINAL channel numbering
                 registry, channel_map = list(ck['slicing_registry']), dict(ck.get('channel_map') or {})
                 log(f"  continuing its slicing registry: {len(registry)} earlier cut(s)")
-        elif cfg.model.init in ('vgg16', 'scratch'):
+        elif cfg.model.init in ('pretrained', 'vgg16', 'scratch', 'scratch_like'):
             model = task.build_model()
         else:
-            sys.exit(f"model.init must be vgg16 | checkpoint | scratch, got {cfg.model.init!r}")
+            sys.exit(f"model.init must be pretrained | checkpoint | scratch | scratch_like, got {cfg.model.init!r}")
         orig_params = count_params(model)
         if cfg.model.init == 'checkpoint' and isinstance(ck, dict) and ck.get('orig_params'):
             orig_params = int(ck['orig_params'])     # sizes stay relative to the original full model
@@ -425,7 +454,8 @@ def main():
                      'pass_buf': pass_buf, 'last_accepted': last_accepted, 'orig_params': orig_params,
                      'step': step, 'lr': lr, 'accepted_lr': accepted_lr, 'phys_batch': phys_batch, 'accum': accum,
                      'plateau': plateau, 'lr_steps': lrc.steps, 'pg': pg, 'accepted_score': accepted_score,
-                     'registry': registry, 'channel_map': channel_map, 'selection_mode': selection_mode()},
+                     'registry': registry, 'channel_map': channel_map, 'selection_mode': selection_mode(),
+                     'watchdog': wd},
                     state_path)
 
     def write_registry():
@@ -541,6 +571,91 @@ def main():
         give_up = plateaued and not good and target is not None
         return plateaued and good, False, give_up
 
+    def do_cut():
+        """remove the selected units (surgical: after the ramp; butcher: right after an accept / retry)"""
+        nonlocal model, selection, opt, lr, plateau, pg
+        before = count_params(model)
+        rec = S.slice_record(model, selection, channel_map)
+        for r in rec:
+            channel_map[r['layer_index']] = r['kept_original_indices']
+        registry.append({'cycle': schedule.cycle, 'pass': rotation.total_passes, 'method': method,
+                         'cut_ratio': schedule.cut_ratio, 'importance': str(sc.importance),
+                         'index_pattern': str(sc.get('index_pattern', 'interleaved')), 'layers': rec})
+        write_registry()
+        model = S.cut(model, selection).to(device)
+        selection = {}
+        schedule.after_cut()
+        lr = max(float(cfg.training.lr_min), accepted_lr * float(cfg.training.lr_cycle_decay))
+        opt = make_optimizer(model, cfg, lr); lrc.reset()
+        plateau = {'best': float('inf'), 'wait': 0}
+        pg = {}
+        after = count_params(model)
+        log(f"[cycle {schedule.cycle}] CUT ({method}): {before:,} -> {after:,} params ({after / orig_params:.1%} "
+            f"of start), lr {lr:.2e}")
+
+    def butcher_cut():
+        """Butcher Slicing: no ramp, no penalty - cut at once and recover. False if nothing is left to cut."""
+        nonlocal selection
+        selection = select_now_units()
+        if not selection:
+            return False
+        log(f"[cycle {schedule.cycle}] butcher: cutting {sum(len(v) for v in selection.values())} units "
+            f"(ratio {schedule.cut_ratio:.3f}, pattern {sc.get('index_pattern', 'interleaved')})")
+        do_cut()
+        return True
+
+    def watchdog_check(score, phase, fm, tm, params):
+        """Long-term plateau: in a learn phase, the best smoothed score of the last `passes` passes is not
+        better (by min_delta) than the score `passes` passes ago - whatever the network's size was then
+        (the history runs across cuts and ramps; the check itself only runs in learn phases, because the
+        ramp lowers the score on purpose). -> results written, run stops, --resume restarts from here."""
+        w = cfg.get('watchdog', {}) or {}
+        if not w.get('enabled', True):
+            return False
+        s_ = 0.0 if score is None or math.isnan(score) else float(score)
+        wd['ema'] = s_ if wd.get('ema') is None else 0.5 * wd['ema'] + 0.5 * s_
+        wd['hist'].append(round(wd['ema'], 6))
+        n = max(10, int(w.get('passes', 10)))
+        del wd['hist'][:-(n + 1)]
+        if phase != 'learn' or len(wd['hist']) <= n:
+            return False
+        ref, recent = wd['hist'][0], max(wd['hist'][1:])
+        if recent > ref + float(w.get('min_delta', 0.002)):
+            return False
+        p_ = rotation.total_passes
+        sdir = run_dir / 'stalled'
+        sdir.mkdir(exist_ok=True)
+        torch.save(model_file(model, cfg, task, {'cycle': schedule.cycle, 'params': params, 'orig_params': orig_params,
+                                                 'metrics': {'fold': fm, 'test': tm}, 'stalled_at_pass': p_,
+                                                 'slicing_registry': registry, 'channel_map': channel_map}),
+                   sdir / f"model_pass_{p_:04d}.pth")
+        info = {'pass': p_, 'cycle': schedule.cycle, 'phase': phase, 'params': params,
+                'param_ratio': params / orig_params, 'score_now': wd['ema'], 'score_window': wd['hist'],
+                'window_passes': n, 'min_delta': float(w.get('min_delta', 0.002)), 'lr': lr,
+                'last_accepted': last_accepted, 'fold': fm, 'test': tm,
+                'restart': f"python code_new/train_surgical.py --config <same config> --set run.name={cfg.run.name} "
+                           f"--resume   (add --set ... to change settings, e.g. training.lr)"}
+        (sdir / f"pass_{p_:04d}.json").write_text(json.dumps(info, indent=1, default=float), encoding='utf-8')
+        wd['stalled'] = p_
+        log(f"[watchdog] no improvement over the last {n} passes (best {recent:.4f} vs {ref:.4f} {n} passes ago) "
+            f"-> stopping; results in stalled/pass_{p_:04d}.json, model stalled/model_pass_{p_:04d}.pth; "
+            f"restart from here with --resume")
+        return True
+
+    def eval_indices(b, f):
+        """next-fold check: at most folds.max_eval_items_per_pass / k crops of the fold per step, a different
+        window of a fixed shuffled order every pass (all crops come up over the passes; mistake replay
+        keeps its errors between looks). The held-out test patients are always scored in full."""
+        cap = cfg.folds.get('max_eval_items_per_pass')
+        cap = int(cfg.folds.get('max_items_per_pass', 0) or 0) if cap is None else int(cap or 0)
+        idx = b.folds[f]
+        n = math.ceil(cap / int(cfg.folds.k)) if cap > 0 else 0
+        if not n or len(idx) <= n:
+            return idx
+        order = b.eval_orders.setdefault(f, random.Random(int(cfg.run.seed) * 31 + f).sample(list(idx), len(idx)))
+        start = (rotation.total_passes * n) % len(order)
+        return (order + order)[start:start + n]
+
     fm_holder = {'fm': {}, 'tm': {}}
     done, reason = False, ''
     fold_acc = task.new_accumulator()
@@ -549,6 +664,12 @@ def main():
         while not done:
             if pass_info is None:                                     # ── start of a pass
                 pass_info = schedule.begin_pass()
+                if method == 'butcher':
+                    # Butcher Slicing: fixed dropout (30 %) while learning, switched off for the first
+                    # pass(es) after every cut so the cut network can settle, then on again
+                    off = int(sc.get('butcher_dropout_off_passes', 1))
+                    pass_info['dropout'] = 0.0 if schedule.cycle > 0 and schedule.phase_passes < off \
+                        else float(sc.get('butcher_dropout', 0.3))
                 model.set_dropout(pass_info['dropout'], list(sc.dropout_layers) if sc.get('dropout_layers') else None)
                 if pass_info['select_now']:
                     selection = select_now_units()
@@ -583,7 +704,7 @@ def main():
                     log(f"[memory] out of memory -> batch {phys_batch} x {accum} accumulation "
                         f"(same {phys_batch * accum} per optimizer step); repeating this step")
             step_acc = task.new_accumulator()
-            test_loss = evaluate(model, task, b, b.folds[te_f], device, use_amp, _Both(step_acc, fold_acc), tracker,
+            test_loss = evaluate(model, task, b, eval_indices(b, te_f), device, use_amp, _Both(step_acc, fold_acc), tracker,
                                  learner=learner if schedule.phase == 'learn' else None,   # not while the ramp degrades on purpose
                                  passes=rotation.total_passes)
             sm = step_acc.result()
@@ -596,7 +717,10 @@ def main():
                          dropout=pass_info['dropout'], penalty=pass_info['penalty'], **{k: sm.get(k) for k in mf})
             if step % max(1, int(cfg.logging.print_every_steps)) == 0:
                 log(f"  step {step:5d} | pass {rotation.total_passes + 1} [{b.name}] train f{tr_f}"
-                    f"{f' (+{extra} replay)' if extra else ''} -> test f{te_f} | loss {loss:.4f} | {task.short(sm)}"
+                    f"{f' (+{extra} replay)' if extra else ''}"
+                    + (lambda st: f" [pos {st['positives']}/{st['items']}, neg {st['neg_used']}/{st['neg_total']}]"
+                       if st else '')(b.train_sampler.last_stats)
+                    + f" -> test f{te_f} | loss {loss:.4f} | {task.short(sm)}"
                     f" | drop {pass_info['dropout']:.2f} pen {pass_info['penalty']:.3f}")
             pass_done, switched = rotation.advance()
 
@@ -713,28 +837,14 @@ def main():
                         done, reason = True, f"max_cycles ({sc.max_cycles}) reached"
                     elif params <= float(sc.target_param_ratio) * orig_params:
                         done, reason = True, f"target size reached ({params / orig_params:.1%} of start)"
+                    elif method == 'butcher':
+                        if not butcher_cut():
+                            done, reason = True, f"nothing left to cut (every layer at min_channels {sc.min_channels})"
                     else:
                         schedule.start_ramp()
                         pg = {}
                 elif action == 'cut':
-                    before = count_params(model)
-                    rec = S.slice_record(model, selection, channel_map)
-                    for r in rec:
-                        channel_map[r['layer_index']] = r['kept_original_indices']
-                    registry.append({'cycle': schedule.cycle, 'pass': rotation.total_passes,
-                                     'cut_ratio': schedule.cut_ratio, 'importance': str(sc.importance),
-                                     'layers': rec})
-                    write_registry()
-                    model = S.cut(model, selection).to(device)
-                    selection = {}
-                    schedule.after_cut()
-                    lr = max(float(cfg.training.lr_min), accepted_lr * float(cfg.training.lr_cycle_decay))
-                    opt = make_optimizer(model, cfg, lr); lrc.reset()
-                    plateau = {'best': float('inf'), 'wait': 0}
-                    pg = {}
-                    after = count_params(model)
-                    log(f"[cycle {schedule.cycle}] CUT: {before:,} -> {after:,} params ({after / orig_params:.1%} "
-                        f"of start), lr {lr:.2e}")
+                    do_cut()
                 elif action == 'fail':
                     if last_accepted is None:
                         done, reason = True, (f"gate not reached in {schedule.max_learn()} passes - raise "
@@ -754,8 +864,13 @@ def main():
                             plateau = {'best': float('inf'), 'wait': 0}
                             pg = {}
                             log(f"  retry {schedule.retries} with cut ratio {schedule.cut_ratio:.3f}")
+                            if method == 'butcher' and not butcher_cut():
+                                done, reason = True, "nothing left to cut"
+
                         else:
                             done, reason = True, "recovery failed and no retry left"
+                if not done and watchdog_check(task.score(gm), phase_before, fm, tm, params):
+                    done, reason, stalled = True, f"long-term plateau (watchdog) at pass {rotation.total_passes}", True
                 if switched:
                     log(f"[data] {cfg.folds.passes_per_dataset} passes done -> next dataset")
                 pass_info = None
@@ -778,6 +893,12 @@ def main():
         log(f"final model: {run_dir / 'final_model.pth'} (= {Path(last_accepted).name})")
     else:
         log("no model passed the gate yet - there is no final model")
+    (run_dir / 'run_result.json').write_text(json.dumps({
+        'finished': datetime.now().isoformat(timespec='seconds'), 'reason': reason, 'stalled': stalled,
+        'stalled_at_pass': wd.get('stalled'), 'passes': rotation.total_passes, 'cycle': schedule.cycle,
+        'params': count_params(model), 'orig_params': orig_params,
+        'final_model': str(run_dir / 'final_model.pth') if last_accepted else None,
+        'accepted': sorted(str(p) for p in (run_dir / 'accepted').glob('cycle_*.pth'))}, indent=1), encoding='utf-8')
     return 0
 
 
